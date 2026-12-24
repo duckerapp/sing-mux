@@ -46,6 +46,12 @@ const (
 	// we buffer per stream.
 	transportDefaultStreamFlow = 4 << 20
 
+	// transportInflowMinRefresh batches client WINDOW_UPDATE frames to 6.25%
+	// of transportDefaultStreamFlow (4 MiB) instead of 4 KiB, cutting wmu lock
+	// contention and small uplink TLS writes during downloads while inflow.add
+	// still refreshes immediately once unsent >= avail on smaller windows.
+	transportInflowMinRefresh = 256 << 10
+
 	defaultUserAgent = "Go-http-client/2.0"
 
 	// initialMaxConcurrentStreams is a connections maxConcurrentStreams until
@@ -627,7 +633,7 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool) (*ClientConn, erro
 	cc.bw.Write(clientPreface)
 	cc.fr.WriteSettings(initialSettings...)
 	cc.fr.WriteWindowUpdate(0, uint32(conf.MaxUploadBufferPerConnection))
-	cc.inflow.init(conf.MaxUploadBufferPerConnection + initialWindowSize)
+	cc.inflow.initWithMinRefresh(conf.MaxUploadBufferPerConnection+initialWindowSize, transportInflowMinRefresh)
 	cc.bw.Flush()
 	if cc.werr != nil {
 		cc.Close()
@@ -1989,7 +1995,7 @@ type resAndError struct {
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
 	cs.flow.add(int32(cc.initialWindowSize))
 	cs.flow.setConnFlow(&cc.flow)
-	cs.inflow.init(cc.initialStreamRecvWindowSize)
+	cs.inflow.initWithMinRefresh(cc.initialStreamRecvWindowSize, transportInflowMinRefresh)
 	cs.ID = cc.nextStreamID
 	cc.nextStreamID += 2
 	cc.streams[cs.ID] = cs
@@ -2529,15 +2535,15 @@ func (b transportResponseBody) Close() error {
 		connAdd := cc.inflow.add(unread)
 		cc.mu.Unlock()
 
-		// TODO(dneil): Acquiring this mutex can block indefinitely.
-		// Move flow control return to a goroutine?
-		cc.wmu.Lock()
-		// Return connection-level flow control.
 		if connAdd > 0 {
+			// TODO(dneil): Acquiring this mutex can block indefinitely.
+			// Move flow control return to a goroutine?
+			cc.wmu.Lock()
+			// Return connection-level flow control.
 			cc.fr.WriteWindowUpdate(0, uint32(connAdd))
+			cc.bw.Flush()
+			cc.wmu.Unlock()
 		}
-		cc.bw.Flush()
-		cc.wmu.Unlock()
 	}
 
 	select {
