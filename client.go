@@ -190,6 +190,9 @@ func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 // закрывается, и выбор повторяется — пока не найдётся живая или не откроется новая.
 func (c *Client) offer(ctx context.Context) (abstractSession, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		session, fresh, err := c.pick(ctx)
 		if err == nil {
 			c.probeOthers(session)
@@ -198,7 +201,14 @@ func (c *Client) offer(ctx context.Context) (abstractSession, error) {
 			return session, err
 		}
 		checked, ok := session.(*checkedSession)
-		if !ok || !checked.needsProbe() || checked.verify() {
+		if !ok || !checked.needsProbe() {
+			return session, nil
+		}
+		alive, err := checked.verify(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if alive {
 			return session, nil
 		}
 	}
@@ -365,8 +375,9 @@ func (c *Client) dialSession(ctx context.Context) (abstractSession, error) {
 	if c.padding {
 		conn = newPaddingConn(conn)
 	}
-	// ducker: запоминаем, когда из канала последний раз что-то пришло (health.go).
-	activity := newActivityConn(conn)
+	// ducker: запоминаем, когда из канала последний раз что-то пришло, и отслеживаем
+	// запись без ответа для активного обрыва Wi-Fi (health.go, D-687).
+	activity := newActivityConn(conn, c.health.unackedTimeout)
 	conn = activity
 	rawSession, err := newClientSession(conn, c.protocol, c.health)
 	if err != nil {

@@ -239,11 +239,19 @@ func (s *h2MuxClientSession) Open(tcpTimeout time.Duration) (net.Conn, error) {
 		case <-connCtx.Done():
 			return
 		case <-timer.C:
-			cancel()
+			select {
+			case <-requestDone:
+				return
+			case <-connCtx.Done():
+				return
+			default:
+			}
 			// ducker: сервер отвечает на открытие потока сразу; молчит — проверяем канал.
+			// Quarantine before cancel() so an immediate retry after Read wakes up skips this session (D-687).
 			if s.onStall != nil {
 				s.onStall()
 			}
+			cancel()
 		}
 	}()
 	go func() {

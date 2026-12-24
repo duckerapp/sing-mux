@@ -60,6 +60,11 @@ type healthConfig struct {
 	// Как часто, пока ждём приговора, смотреть, не пришло ли что-нибудь.
 	condemnPoll time.Duration
 
+	// Write-without-read threshold (D-687): if writes happen with zero reads for this
+	// duration, send one lightweight PING. Kept strictly above defaultPingTimeout (7 s)
+	// so idle ReadIdleTimeout probes never race with it. Zero disables the detector.
+	unackedTimeout time.Duration
+
 	// HTTP/2 transport timeouts for new h2mux client sessions (D-687). Zero falls back to defaults.
 	pingTimeout      time.Duration
 	writeByteTimeout time.Duration
@@ -72,6 +77,7 @@ var defaultHealth = healthConfig{
 	probeDefault:     2 * time.Second,
 	condemnAfter:     8 * time.Second,
 	condemnPoll:      250 * time.Millisecond,
+	unackedTimeout:   8 * time.Second,
 	pingTimeout:      defaultPingTimeout,
 	writeByteTimeout: defaultWriteByteTimeout,
 }
@@ -81,26 +87,148 @@ type sessionPinger interface {
 	ping(ctx context.Context) error
 }
 
-// activityConn запоминает, когда из соединения последний раз что-то прочиталось.
+// activityConn запоминает, когда из соединения последний раз что-то прочиталось, и
+// отслеживает запись без ответного чтения (D-687) без пробуждений на простое.
 // Время — по настенным часам: монотонные у Go во сне телефона стоят, а NAT оператора
 // считает настоящее время.
 type activityConn struct {
 	net.Conn
-	lastRead atomic.Int64 // UnixNano
+	lastRead       atomic.Int64 // UnixNano
+	unackedSince   atomic.Int64 // UnixNano of first write since last read; 0 when none
+	unackedTimeout time.Duration
+
+	mu         sync.Mutex
+	closed     bool
+	timer      *time.Timer
+	timerArmed atomic.Bool
+	onUnacked  func()
 }
 
-func newActivityConn(conn net.Conn) *activityConn {
-	c := &activityConn{Conn: conn}
+func newActivityConn(conn net.Conn, unackedTimeout time.Duration) *activityConn {
+	c := &activityConn{
+		Conn:           conn,
+		unackedTimeout: unackedTimeout,
+	}
 	c.lastRead.Store(time.Now().UnixNano())
 	return c
+}
+
+func (c *activityConn) setOnUnacked(fn func()) {
+	if c.unackedTimeout <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.onUnacked = fn
+	if !c.closed && fn != nil && c.unackedSince.Load() != 0 && !c.timerArmed.Load() {
+		c.armTimerLocked()
+	}
+	c.mu.Unlock()
 }
 
 func (c *activityConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.lastRead.Store(time.Now().UnixNano())
+		c.ResetUnacked()
 	}
 	return n, err
+}
+
+// ResetUnacked clears pending unacked-write tracking and stops its timer (D-687).
+// Also called by http2.ClientConn when active streams drop to zero so stream-teardown
+// writes (e.g. RST_STREAM) never trigger an idle wakeup or PING. Keeps c.mu a leaf lock.
+func (c *activityConn) ResetUnacked() {
+	if c.unackedSince.Load() != 0 {
+		if c.unackedSince.Swap(0) != 0 && c.timerArmed.Load() {
+			c.disarmTimer()
+		}
+	}
+}
+
+func (c *activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.unackedTimeout > 0 && c.unackedSince.Load() == 0 {
+		if c.unackedSince.CompareAndSwap(0, time.Now().UnixNano()) {
+			c.armTimer()
+		}
+	}
+	return n, err
+}
+
+func (c *activityConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.timerArmed.Store(false)
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *activityConn) armTimer() {
+	c.mu.Lock()
+	if !c.closed && c.onUnacked != nil && !c.timerArmed.Load() {
+		c.armTimerLocked()
+	}
+	c.mu.Unlock()
+}
+
+// armTimerLocked must be called with c.mu held and c.unackedTimeout > 0.
+func (c *activityConn) armTimerLocked() {
+	// Store timerArmed before re-checking unackedSince (Dekker pair with Read's Swap(0) + timerArmed.Load)
+	// so a concurrent Read either disarms the timer or prevents us from arming it here.
+	c.timerArmed.Store(true)
+	if c.unackedSince.Load() == 0 {
+		c.timerArmed.Store(false)
+		return
+	}
+	if c.timer == nil {
+		c.timer = time.AfterFunc(c.unackedTimeout, c.onTimer)
+	} else {
+		c.timer.Reset(c.unackedTimeout)
+	}
+}
+
+func (c *activityConn) disarmTimer() {
+	c.mu.Lock()
+	if c.unackedSince.Load() == 0 {
+		if c.timer != nil {
+			c.timer.Stop()
+		}
+		c.timerArmed.Store(false)
+	}
+	c.mu.Unlock()
+}
+
+func (c *activityConn) onTimer() {
+	c.mu.Lock()
+	if c.closed || !c.timerArmed.Load() {
+		c.mu.Unlock()
+		return
+	}
+	since := c.unackedSince.Load()
+	if since == 0 {
+		c.timerArmed.Store(false)
+		c.mu.Unlock()
+		return
+	}
+	elapsed := time.Duration(time.Now().UnixNano() - since)
+	if elapsed < c.unackedTimeout {
+		remaining := c.unackedTimeout - elapsed
+		if remaining > c.unackedTimeout {
+			remaining = c.unackedTimeout
+		}
+		c.timer.Reset(remaining)
+		c.mu.Unlock()
+		return
+	}
+	c.timerArmed.Store(false)
+	cb := c.onUnacked
+	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func (c *activityConn) Upstream() any {
@@ -117,14 +245,17 @@ type checkedSession struct {
 	conn   *activityConn
 	client *Client
 
-	access  sync.Mutex
-	suspect bool         // новых потоков не даём, ждём приговора
-	probing *probeResult // идущая проверка, общая для всех, кто её ждёт
+	access        sync.Mutex
+	suspect       bool         // новых потоков не даём, ждём приговора
+	quarantined   bool         // ducker (D-687): temporary exclusion during onStall probe
+	quarantineGen uint64       // ducker (D-687): prevents an older probe from clearing a newer quarantine
+	probing       *probeResult // идущая проверка, общая для всех, кто её ждёт
 }
 
 type probeResult struct {
-	done chan struct{}
-	err  error
+	done  chan struct{}
+	err   error
+	alive bool
 }
 
 func newCheckedSession(session abstractSession, conn *activityConn, client *Client) *checkedSession {
@@ -132,11 +263,20 @@ func newCheckedSession(session abstractSession, conn *activityConn, client *Clie
 	if h2, ok := session.(*h2MuxClientSession); ok {
 		h2.onStall = s.stalled
 	}
+	if _, ok := session.(sessionPinger); ok {
+		conn.setOnUnacked(s.onUnacked)
+	}
 	return s
 }
 
 func (s *checkedSession) CanTakeNewRequest() bool {
-	return !s.isSuspect() && s.abstractSession.CanTakeNewRequest()
+	return !s.isExcluded() && s.abstractSession.CanTakeNewRequest()
+}
+
+func (s *checkedSession) isExcluded() bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return s.suspect || s.quarantined
 }
 
 func (s *checkedSession) isSuspect() bool {
@@ -145,67 +285,155 @@ func (s *checkedSession) isSuspect() bool {
 	return s.suspect
 }
 
+func (s *checkedSession) clearQuarantine(gen uint64) {
+	s.access.Lock()
+	if s.quarantineGen == gen {
+		s.quarantined = false
+	}
+	s.access.Unlock()
+}
+
 func (s *checkedSession) needsProbe() bool {
 	return s.conn.idle() > s.client.health.probeIdle
 }
 
 // verify отвечает, можно ли отдать сессию новому потоку. Зовётся без Client.access:
 // проверка ждёт сеть, и держать при этом замок клиента — значит тормозить всех.
-func (s *checkedSession) verify() bool {
+// Caller ctx cancellation stops waiting without killing or condemning the session;
+// the background probe finishes on its own (D-687).
+func (s *checkedSession) verify(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	pinger, ok := s.abstractSession.(sessionPinger)
 	if !ok {
 		// smux пинговать не умеет. Пустую сессию дешевле открыть заново, чем гадать;
 		// сессию с потоками оставляем, как было в апстриме.
 		if s.NumStreams() == 0 {
 			s.closeSilent("idle smux session")
-			return false
+			return false, nil
 		}
-		return true
+		return true, nil
 	}
 
-	mark := s.conn.lastRead.Load()
-	err := s.probe(pinger, s.client.probeTimeout())
-	if err == nil || s.conn.lastRead.Load() > mark {
-		s.clearSuspect()
-		return true
+	res, err := s.probe(ctx, pinger, s.client.probeTimeout())
+	if err != nil {
+		return false, err
 	}
-
-	if s.NumStreams() == 0 {
-		s.closeSilent("no answer to ping")
-	} else {
-		s.condemn(pinger, mark)
-	}
-	return false
+	return res.alive, nil
 }
 
-// stalled — поток h2mux не получил ответа сервера за tcpTimeout. Сервер отвечает на
-// открытие потока сразу, так что это почти наверняка мёртвый канал.
+func (s *checkedSession) verifyBackground() {
+	_, _ = s.verify(context.Background())
+}
+
+// stalled — поток h2mux не получил ответа сервера за tcpTimeout. Временно убираем сессию
+// из ротации на время проверки, не разрывая активные потоки (D-687).
 func (s *checkedSession) stalled() {
-	go s.verify()
+	if s.IsClosed() {
+		return
+	}
+	s.access.Lock()
+	if s.suspect {
+		s.access.Unlock()
+		return
+	}
+	s.quarantined = true
+	s.quarantineGen++
+	gen := s.quarantineGen
+	s.access.Unlock()
+	stallMark := s.conn.lastRead.Load()
+
+	go s.verifyStall(gen, stallMark)
 }
 
-// probe шлёт пинг; одновременные вызовы ждут один и тот же пинг.
-func (s *checkedSession) probe(pinger sessionPinger, timeout time.Duration) error {
+func (s *checkedSession) verifyStall(gen uint64, stallMark int64) {
+	pinger, ok := s.abstractSession.(sessionPinger)
+	if !ok {
+		if s.NumStreams() == 0 {
+			s.closeSilent("stalled non-pingable session")
+		}
+		s.clearQuarantine(gen)
+		return
+	}
+	for {
+		if s.IsClosed() {
+			s.clearQuarantine(gen)
+			return
+		}
+		res, err := s.probe(context.Background(), pinger, s.client.probeTimeout())
+		if err != nil || !res.alive {
+			s.clearQuarantine(gen)
+			return
+		}
+		if res.err == nil || s.conn.lastRead.Load() > stallMark {
+			s.clearQuarantine(gen)
+			return
+		}
+		// Joined an older probe that passed only on reads prior to this stall; re-probe once.
+	}
+}
+
+// onUnacked triggers one lightweight probe when writes went unanswered for unackedTimeout (D-687).
+// Leaves the session eligible for streams until the probe actually fails so slow live servers stay unaffected.
+func (s *checkedSession) onUnacked() {
+	if s.IsClosed() || s.NumStreams() == 0 {
+		return
+	}
+	since := s.conn.unackedSince.Load()
+	if since == 0 || time.Duration(time.Now().UnixNano()-since) < s.conn.unackedTimeout {
+		return
+	}
+	if s.isSuspect() {
+		return
+	}
+	go s.verifyBackground()
+}
+
+// probe шлёт пинг; одновременные вызовы ждут один и тот же пинг и уважают отмену ctx.
+// The shared probe goroutine is bounded by timeout (independent of any single caller's ctx)
+// and applies the liveness transition before waking waiters.
+func (s *checkedSession) probe(ctx context.Context, pinger sessionPinger, timeout time.Duration) (*probeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.access.Lock()
 	result := s.probing
 	if result == nil {
 		result = &probeResult{done: make(chan struct{})}
 		s.probing = result
+		mark := s.conn.lastRead.Load()
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			start := time.Now()
 			silent := s.conn.idle().Round(time.Second)
-			result.err = pinger.ping(ctx)
+			pingErr := pinger.ping(probeCtx)
 			cancel()
 			// В подробном журнале видно, ловила ли проверка мёртвые сессии: по нему и
 			// разбираем жалобы «подключается по 10 секунд».
-			if result.err == nil {
+			if pingErr == nil {
 				rtt := time.Since(start)
 				s.client.observeRTT(rtt)
 				s.client.logger.Debug("mux: session alive after ", silent, " of silence, ping ", rtt.Round(time.Millisecond))
 			} else {
 				s.client.logger.Debug("mux: no ping answer in ", timeout, " after ", silent, " of silence")
 			}
+
+			closed := s.IsClosed()
+			alive := !closed && (pingErr == nil || s.conn.lastRead.Load() > mark)
+			result.err = pingErr
+			result.alive = alive
+
+			if alive {
+				s.clearSuspect()
+			} else if !closed {
+				if s.NumStreams() == 0 {
+					s.closeSilent("no answer to ping")
+				} else {
+					s.condemn(pinger, mark)
+				}
+			}
+
 			s.access.Lock()
 			s.probing = nil
 			s.access.Unlock()
@@ -213,8 +441,12 @@ func (s *checkedSession) probe(pinger sessionPinger, timeout time.Duration) erro
 		}()
 	}
 	s.access.Unlock()
-	<-result.done
-	return result.err
+	select {
+	case <-result.done:
+		return result, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // condemn: новых потоков не даём и ждём признаков жизни condemnAfter. Дождались —
@@ -223,10 +455,12 @@ func (s *checkedSession) probe(pinger sessionPinger, timeout time.Duration) erro
 func (s *checkedSession) condemn(pinger sessionPinger, mark int64) {
 	s.access.Lock()
 	if s.suspect {
+		s.quarantined = false
 		s.access.Unlock()
 		return
 	}
 	s.suspect = true
+	s.quarantined = false
 	s.access.Unlock()
 
 	go func() {
@@ -242,6 +476,9 @@ func (s *checkedSession) condemn(pinger sessionPinger, mark int64) {
 		for {
 			select {
 			case err := <-answered:
+				if s.IsClosed() {
+					return
+				}
 				if err == nil || s.conn.lastRead.Load() > mark {
 					s.clearSuspect()
 					s.client.logger.Debug("mux: silent session came back")
@@ -250,6 +487,9 @@ func (s *checkedSession) condemn(pinger sessionPinger, mark int64) {
 				s.closeSilent("no sign of life with open streams")
 				return
 			case <-ticker.C:
+				if s.IsClosed() {
+					return
+				}
 				if s.conn.lastRead.Load() > mark {
 					s.clearSuspect()
 					s.client.logger.Debug("mux: silent session came back")
@@ -308,7 +548,7 @@ func (c *Client) observeRTT(rtt time.Duration) {
 func (c *Client) probeOthers(chosen abstractSession) {
 	for _, s := range c.sessionsSnapshot() {
 		if abstractSession(s) != chosen && s.needsProbe() {
-			go s.verify()
+			go s.verifyBackground()
 		}
 	}
 }
@@ -368,10 +608,20 @@ func ResetAll() {
 // откроет приложение. К этому моменту мёртвые сессии уже будут закрыты, а живые —
 // подтверждены. Не ждёт результата.
 func ProbeAll() {
+	probeAll(false)
+}
+
+// ProbeAllForce проверяет все открытые сессии сразу, не оглядываясь на probeIdle:
+// текущая сеть вернула validated false -> true (D-687). Не ждёт результата.
+func ProbeAllForce() {
+	probeAll(true)
+}
+
+func probeAll(force bool) {
 	for _, c := range registered() {
 		for _, s := range c.sessionsSnapshot() {
-			if s.needsProbe() {
-				go s.verify()
+			if force || s.needsProbe() {
+				go s.verifyBackground()
 			}
 		}
 	}

@@ -2006,9 +2006,18 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 		panic("forgetting unknown stream id")
 	}
 	cc.lastActive = time.Now()
-	if len(cc.streams) == 0 && cc.idleTimer != nil {
-		cc.idleTimer.Reset(cc.idleTimeout)
-		cc.lastIdle = time.Now()
+	if len(cc.streams) == 0 {
+		if cc.idleTimer != nil {
+			cc.idleTimer.Reset(cc.idleTimeout)
+			cc.lastIdle = time.Now()
+		}
+		// ducker (D-687): disarm any unacked-write timer armed by stream teardown
+		// (e.g. RST_STREAM) so an idle connection has zero wakeups and zero extra PINGs.
+		if cc.streamsReserved == 0 {
+			if r, ok := cc.tconn.(interface{ ResetUnacked() }); ok {
+				r.ResetUnacked()
+			}
+		}
 	}
 	// Wake up writeRequestBody via clientStream.awaitFlowControl and
 	// wake up RoundTrip if there is a pending request.
