@@ -19,7 +19,11 @@ import (
 	"github.com/metacubex/sing-mux/http2"
 )
 
-const idleTimeout = 30 * time.Second
+const (
+	idleTimeout             = 30 * time.Second
+	defaultPingTimeout      = 7 * time.Second  // ducker (D-687): faster dead-link cut than http2 default 15 s
+	defaultWriteByteTimeout = 10 * time.Second // ducker (D-687): bound wmu stalls on zero write progress
+)
 
 var _ abstractSession = (*h2MuxServerSession)(nil)
 
@@ -55,7 +59,12 @@ func (s *h2MuxServerSession) ServeHTTP(writer http.ResponseWriter, request *http
 	defer s.active.Add(-1)
 	writer.WriteHeader(http.StatusOK)
 	conn := newHTTP2Wrapper(newHTTPConn(request.Body, writer), writer.(http.Flusher))
-	s.inbound <- conn
+	select {
+	case s.inbound <- conn:
+	case <-s.done:
+		_ = conn.Close()
+		return
+	}
 	select {
 	case <-conn.done:
 	case <-s.done:
@@ -170,10 +179,18 @@ type h2MuxClientSession struct {
 	onStall    func() // ducker: поток не дождался ответа сервера (health.go)
 }
 
-func newH2MuxClient(conn net.Conn) (*h2MuxClientSession, error) {
+func newH2MuxClient(conn net.Conn, pingTimeout, writeByteTimeout time.Duration) (*h2MuxClientSession, error) {
+	if pingTimeout <= 0 {
+		pingTimeout = defaultPingTimeout
+	}
+	if writeByteTimeout <= 0 {
+		writeByteTimeout = defaultWriteByteTimeout
+	}
 	session := &h2MuxClientSession{
 		transport: &http2.Transport{
 			ReadIdleTimeout:  idleTimeout,
+			PingTimeout:      pingTimeout,
+			WriteByteTimeout: writeByteTimeout,
 			MaxReadFrameSize: buf.BufferSize,
 		},
 	}
@@ -191,10 +208,17 @@ func (s *h2MuxClientSession) GetClientConn(req *http.Request, addr string) (*htt
 }
 
 func (s *h2MuxClientSession) MarkDead(conn *http2.ClientConn) {
-	s.Close()
+	// ducker (D-687): do not force-close on MarkDead. http2 calls MarkDead inside
+	// processGoAway before setGoAway; closing here would abort active streams that
+	// should drain gracefully. ClientConn closes itself on error/EOF/drain-complete.
 }
 
 func (s *h2MuxClientSession) Open(tcpTimeout time.Duration) (net.Conn, error) {
+	// ducker (D-687): fail fast when the session is already closed or draining (GOAWAY)
+	// so Client.openStream retries immediately on a fresh session without spawning goroutines.
+	if !s.CanTakeNewRequest() {
+		return nil, net.ErrClosed
+	}
 	pipeInReader, pipeInWriter := io.Pipe()
 	request := &http.Request{
 		Method: http.MethodConnect,
@@ -207,10 +231,14 @@ func (s *h2MuxClientSession) Open(tcpTimeout time.Duration) (net.Conn, error) {
 	conn := newLateHTTPConn(pipeInWriter, cancel)
 	requestDone := make(chan struct{})
 	go func() {
+		timer := time.NewTimer(tcpTimeout)
+		defer timer.Stop()
 		select {
 		case <-requestDone:
 			return
-		case <-time.After(tcpTimeout):
+		case <-connCtx.Done():
+			return
+		case <-timer.C:
 			cancel()
 			// ducker: сервер отвечает на открытие потока сразу; молчит — проверяем канал.
 			if s.onStall != nil {
@@ -219,11 +247,15 @@ func (s *h2MuxClientSession) Open(tcpTimeout time.Duration) (net.Conn, error) {
 		}
 	}()
 	go func() {
-		response, err := s.transport.RoundTrip(request)
+		// ducker (D-687): call ClientConn.RoundTrip directly instead of Transport.RoundTrip
+		// so an unusable ClientConn fails immediately instead of retrying in a 5 s backoff loop.
+		response, err := s.clientConn.RoundTrip(request)
 		close(requestDone)
 		if err != nil {
+			cancel()
 			conn.setup(nil, err)
 		} else if response.StatusCode != 200 {
+			cancel()
 			response.Body.Close()
 			conn.setup(nil, E.New("unexpected status: ", response.StatusCode, " ", response.Status))
 		} else {
@@ -248,21 +280,34 @@ func (s *h2MuxClientSession) NumStreams() int {
 
 func (s *h2MuxClientSession) Close() error {
 	s.access.Lock()
-	defer s.access.Unlock()
 	if s.closed {
+		s.access.Unlock()
 		return os.ErrClosed
 	}
 	s.closed = true
+	s.access.Unlock()
 	return s.clientConn.Close()
 }
 
 func (s *h2MuxClientSession) IsClosed() bool {
 	s.access.RLock()
-	defer s.access.RUnlock()
+	closed := s.closed
+	s.access.RUnlock()
+	if closed {
+		return true
+	}
 	state := s.clientConn.State()
-	return s.closed || state.Closed || state.Closing
+	if state.Closed {
+		return true
+	}
+	// ducker (D-687): keep a GOAWAY-draining session open while active streams remain;
+	// CanTakeNewRequest() already excludes it from new streams.
+	return state.Closing && state.StreamsActive == 0
 }
 
 func (s *h2MuxClientSession) CanTakeNewRequest() bool {
+	if s.IsClosed() {
+		return false
+	}
 	return s.clientConn.CanTakeNewRequest()
 }

@@ -20,10 +20,10 @@ type abstractSession interface {
 	CanTakeNewRequest() bool
 }
 
-func newClientSession(conn net.Conn, protocol byte) (abstractSession, error) {
+func newClientSession(conn net.Conn, protocol byte, health healthConfig) (abstractSession, error) {
 	switch protocol {
 	case ProtocolH2Mux:
-		session, err := newH2MuxClient(conn)
+		session, err := newH2MuxClient(conn, health.pingTimeout, health.writeByteTimeout)
 		if err != nil {
 			return nil, err
 		}

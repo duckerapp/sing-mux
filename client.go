@@ -28,6 +28,9 @@ type Client struct {
 	tcpTimeout     time.Duration
 	access         sync.Mutex
 	connections    list.List[abstractSession]
+	generation     uint64    // ducker (D-687): incremented on Reset/Close to discard stale dials
+	dialing        *dialCall // ducker (D-687): coalesced in-flight dial for current generation
+	closed         bool      // ducker (D-687): set by Close so concurrent dials cannot leak after unregister
 	brutal         BrutalOptions
 	srtt           atomic.Int64 // ducker: сглаженная задержка до сервера по пингам, нс (health.go)
 	health         healthConfig // ducker: пороги проверки сессий (health.go)
@@ -134,6 +137,19 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 	return &clientPacketAddrConn{AbstractConn: extendedConn, conn: extendedConn, destination: destination, onRefused: c.onRefused}, nil
 }
 
+// ducker (D-687): shared state for a coalesced unlocked dial (singleflight per Client).
+type dialCall struct {
+	gen      uint64
+	waiters  int
+	finished bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	session  abstractSession
+	err      error
+}
+
+var errClientClosed = E.New("mux client closed")
+
 func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 	var (
 		session abstractSession
@@ -143,10 +159,16 @@ func (c *Client) openStream(ctx context.Context) (net.Conn, error) {
 	for attempts := 0; attempts < 2; attempts++ {
 		session, err = c.offer(ctx)
 		if err != nil {
+			if err == errClientClosed || ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		stream, err = session.Open(c.tcpTimeout)
 		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		break
@@ -182,15 +204,30 @@ func (c *Client) offer(ctx context.Context) (abstractSession, error) {
 	}
 }
 
+func closeSessions(sessions []abstractSession) {
+	for _, s := range sessions {
+		_ = s.Close()
+	}
+}
+
 // pick — выбор сессии из апстримного offer, без проверки. fresh — сессия только что открыта.
 func (c *Client) pick(ctx context.Context) (session abstractSession, fresh bool, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	c.access.Lock()
-	defer c.access.Unlock()
+	if c.closed {
+		c.access.Unlock()
+		return nil, false, errClientClosed
+	}
 
-	var sessions []abstractSession
+	var (
+		sessions []abstractSession
+		closed   []abstractSession
+	)
 	for element := c.connections.Front(); element != nil; {
 		if element.Value.IsClosed() {
-			element.Value.Close()
+			closed = append(closed, element.Value)
 			nextElement := element.Next()
 			c.connections.Remove(element)
 			element = nextElement
@@ -199,43 +236,119 @@ func (c *Client) pick(ctx context.Context) (session abstractSession, fresh bool,
 		sessions = append(sessions, element.Value)
 		element = element.Next()
 	}
+
+	var chosen abstractSession
 	if c.brutal.Enabled {
-		// ducker: подозреваемую сессию brutal-клиент тоже обходит.
+		// ducker: brutal skips suspect and GOAWAY-draining sessions via CanTakeNewRequest.
 		for _, candidate := range sessions {
-			if checked, ok := candidate.(*checkedSession); !ok || !checked.isSuspect() {
-				return candidate, false, nil
+			if candidate.CanTakeNewRequest() {
+				chosen = candidate
+				break
 			}
 		}
-		session, err = c.offerNew(ctx)
-		return session, true, err
-	}
-	session = common.MinBy(common.Filter(sessions, abstractSession.CanTakeNewRequest), abstractSession.NumStreams)
-	if session == nil {
-		session, err = c.offerNew(ctx)
-		return session, true, err
-	}
-	numStreams := session.NumStreams()
-	if numStreams == 0 {
-		return session, false, nil
-	}
-	if c.maxConnections > 0 {
-		if len(sessions) >= c.maxConnections || numStreams < c.minStreams {
-			return session, false, nil
-		}
 	} else {
-		if c.maxStreams > 0 && numStreams < c.maxStreams {
-			return session, false, nil
+		candidate := common.MinBy(common.Filter(sessions, abstractSession.CanTakeNewRequest), abstractSession.NumStreams)
+		if candidate != nil {
+			numStreams := candidate.NumStreams()
+			if numStreams == 0 {
+				chosen = candidate
+			} else if c.maxConnections > 0 {
+				if len(sessions) >= c.maxConnections || numStreams < c.minStreams {
+					chosen = candidate
+				}
+			} else if c.maxStreams > 0 && numStreams < c.maxStreams {
+				chosen = candidate
+			}
 		}
 	}
-	session, err = c.offerNew(ctx)
-	return session, true, err
+	if chosen != nil {
+		c.access.Unlock()
+		closeSessions(closed)
+		return chosen, false, nil
+	}
+
+	// ducker (D-687): dial outside c.access.Lock() and coalesce concurrent callers onto one
+	// in-flight dial so Reset() never stalls and bursts do not trigger TLS handshake storms.
+	call := c.startOrJoinDialLocked()
+	c.access.Unlock()
+	closeSessions(closed)
+
+	select {
+	case <-call.done:
+		return call.session, call.err == nil, call.err
+	case <-ctx.Done():
+		c.access.Lock()
+		call.waiters--
+		if call.waiters == 0 && !call.finished {
+			if c.dialing == call {
+				c.dialing = nil
+			}
+			call.cancel()
+		}
+		c.access.Unlock()
+		return nil, false, ctx.Err()
+	}
 }
 
-func (c *Client) offerNew(ctx context.Context) (abstractSession, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.tcpTimeout)
-	defer cancel()
+func (c *Client) startOrJoinDialLocked() *dialCall {
+	if c.dialing != nil {
+		c.dialing.waiters++
+		return c.dialing
+	}
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), c.tcpTimeout)
+	call := &dialCall{
+		gen:     c.generation,
+		waiters: 1,
+		cancel:  dialCancel,
+		done:    make(chan struct{}),
+	}
+	c.dialing = call
+	go c.runDial(dialCtx, call)
+	return call
+}
+
+func (c *Client) runDial(dialCtx context.Context, call *dialCall) {
+	defer call.cancel()
+	session, err := c.dialSession(dialCtx)
+
+	c.access.Lock()
+	call.finished = true
+	if c.dialing == call {
+		c.dialing = nil
+	}
+	discard := err == nil && (c.closed || c.generation != call.gen || call.waiters == 0)
+	if err == nil && !discard {
+		c.connections.PushBack(session)
+		call.session = session
+	} else if discard {
+		if c.closed {
+			call.err = errClientClosed
+		} else if dialCtx.Err() != nil {
+			call.err = dialCtx.Err()
+		} else {
+			call.err = context.Canceled
+		}
+	} else {
+		call.err = err
+	}
+	close(call.done)
+	c.access.Unlock()
+
+	if discard {
+		_ = session.Close()
+	}
+}
+
+func (c *Client) dialSession(ctx context.Context) (abstractSession, error) {
 	conn, err := c.dialer.DialContext(ctx, N.NetworkTCP, Destination)
 	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	var version byte
@@ -255,21 +368,29 @@ func (c *Client) offerNew(ctx context.Context) (abstractSession, error) {
 	// ducker: запоминаем, когда из канала последний раз что-то пришло (health.go).
 	activity := newActivityConn(conn)
 	conn = activity
-	rawSession, err := newClientSession(conn, c.protocol)
+	rawSession, err := newClientSession(conn, c.protocol, c.health)
 	if err != nil {
-		conn.Close()
+		_ = conn.Close()
 		return nil, err
 	}
 	session := newCheckedSession(rawSession, activity, c)
 	if c.brutal.Enabled {
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = session.Close()
+			case <-done:
+			}
+		}()
 		err = c.brutalExchange(ctx, conn, session)
+		close(done)
 		if err != nil {
-			conn.Close()
-			session.Close()
+			_ = session.Close()
+			_ = conn.Close()
 			return nil, E.Cause(err, "brutal exchange")
 		}
 	}
-	c.connections.PushBack(session)
 	return session, nil
 }
 
@@ -299,17 +420,29 @@ func (c *Client) brutalExchange(ctx context.Context, sessionConn net.Conn, sessi
 	return nil
 }
 
-func (c *Client) Reset() {
+func (c *Client) reset(closing bool) {
 	c.access.Lock()
-	defer c.access.Unlock()
-	for _, session := range c.connections.Array() {
-		session.Close()
+	if closing {
+		c.closed = true
 	}
+	c.generation++
+	if c.dialing != nil {
+		c.dialing.cancel()
+		c.dialing = nil
+	}
+	sessions := c.connections.Array()
 	c.connections.Init()
+	c.access.Unlock()
+
+	closeSessions(sessions)
+}
+
+func (c *Client) Reset() {
+	c.reset(false)
 }
 
 func (c *Client) Close() error {
 	unregister(c) // ducker: health.go
-	c.Reset()
+	c.reset(true)
 	return nil
 }

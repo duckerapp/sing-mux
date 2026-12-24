@@ -669,7 +669,6 @@ func (cc *ClientConn) SetDoNotReuse() {
 
 func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	cc.mu.Lock()
-	defer cc.mu.Unlock()
 
 	old := cc.goAway
 	cc.goAway = f
@@ -699,6 +698,17 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 			// the request should be retried on a new connection.
 			cs.abortStreamLocked(errClientConnGotGoAway)
 		}
+	}
+	// ducker: close an idle connection immediately on GOAWAY so it does not linger
+	// waiting for a server FIN, while connections with active streams keep draining
+	// until forgetStreamID closes them when the last stream finishes.
+	closeIdle := len(cc.streams) == 0 && cc.streamsReserved == 0 && !cc.closed
+	if closeIdle {
+		cc.closed = true
+	}
+	cc.mu.Unlock()
+	if closeIdle {
+		cc.closeConn()
 	}
 }
 
@@ -761,15 +771,15 @@ type ClientConnState struct {
 
 // State returns a snapshot of cc's state.
 func (cc *ClientConn) State() ClientConnState {
-	cc.wmu.Lock()
+	// ducker: maxConcurrentStreams and seenSettings are updated under cc.mu as well as cc.wmu;
+	// reading them under cc.mu alone avoids blocking State/IsClosed/NumStreams behind a stalled
+	// network write holding cc.wmu.
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
 	maxConcurrent := cc.maxConcurrentStreams
 	if !cc.seenSettings {
 		maxConcurrent = 0
 	}
-	cc.wmu.Unlock()
-
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
 	return ClientConnState{
 		Closed:               cc.closed,
 		Closing:              cc.closing || cc.singleUse || cc.doNotReuse || cc.goAway != nil,
@@ -1047,6 +1057,9 @@ func (cc *ClientConn) decrStreamReservationsLocked() {
 }
 
 func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
+	// ducker: mark conn used for direct ClientConn.RoundTrip callers so readLoop.cleanup
+	// does not retain cc in a 5 s unusedWaitTime AfterFunc timer.
+	atomic.StoreUint32(&cc.atomicReused, 1)
 	ctx := req.Context()
 	cs := &clientStream{
 		cc:                   cc,
@@ -2145,10 +2158,13 @@ func (rl *clientConnReadLoop) run() error {
 	var t *time.Timer
 	if readIdleTimeout != 0 {
 		t = time.AfterFunc(readIdleTimeout, cc.healthCheck)
+		// ducker: stop the idle health-check timer when readLoop exits so dead
+		// connections do not trigger a late healthCheck 30 s after closing.
+		defer t.Stop()
 	}
 	for {
 		f, err := cc.fr.ReadFrame()
-		if t != nil {
+		if err == nil && t != nil {
 			t.Reset(readIdleTimeout)
 		}
 		if err != nil {
@@ -2881,11 +2897,20 @@ func (cc *ClientConn) Ping(ctx context.Context) error {
 		}
 		cc.mu.Unlock()
 	}
+	defer func() {
+		// ducker: remove ping entry on cancel, write error, or conn close so cc.pings cannot leak.
+		cc.mu.Lock()
+		delete(cc.pings, p)
+		cc.mu.Unlock()
+	}()
 	var pingError error
 	errc := make(chan struct{})
 	go func() {
 		cc.wmu.Lock()
 		defer cc.wmu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
 		if pingError = cc.fr.WritePing(false, p); pingError != nil {
 			close(errc)
 			return

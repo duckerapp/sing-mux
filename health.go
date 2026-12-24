@@ -59,15 +59,21 @@ type healthConfig struct {
 
 	// Как часто, пока ждём приговора, смотреть, не пришло ли что-нибудь.
 	condemnPoll time.Duration
+
+	// HTTP/2 transport timeouts for new h2mux client sessions (D-687). Zero falls back to defaults.
+	pingTimeout      time.Duration
+	writeByteTimeout time.Duration
 }
 
 var defaultHealth = healthConfig{
-	probeIdle:    35 * time.Second,
-	probeMin:     2 * time.Second,
-	probeMax:     3 * time.Second,
-	probeDefault: 2 * time.Second,
-	condemnAfter: 8 * time.Second,
-	condemnPoll:  250 * time.Millisecond,
+	probeIdle:        35 * time.Second,
+	probeMin:         2 * time.Second,
+	probeMax:         3 * time.Second,
+	probeDefault:     2 * time.Second,
+	condemnAfter:     8 * time.Second,
+	condemnPoll:      250 * time.Millisecond,
+	pingTimeout:      defaultPingTimeout,
+	writeByteTimeout: defaultWriteByteTimeout,
 }
 
 // sessionPinger — сессии, которые умеют пинговать: h2mux и yamux. smux не умеет.
