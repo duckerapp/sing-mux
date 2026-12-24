@@ -386,16 +386,18 @@ func (c *Client) dialSession(ctx context.Context) (abstractSession, error) {
 	}
 	session := newCheckedSession(rawSession, activity, c)
 	if c.brutal.Enabled {
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = session.Close()
-			case <-done:
-			}
-		}()
+		closed := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(closed)
+			_ = session.Close()
+		})
 		err = c.brutalExchange(ctx, conn, session)
-		close(done)
+		if !stop() {
+			<-closed
+			if err == nil {
+				err = ctx.Err()
+			}
+		}
 		if err != nil {
 			_ = session.Close()
 			_ = conn.Close()

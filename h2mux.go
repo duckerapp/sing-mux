@@ -199,6 +199,9 @@ func newH2MuxClient(conn net.Conn, pingTimeout, writeByteTimeout time.Duration) 
 	if err != nil {
 		return nil, err
 	}
+	// ducker (D-687): MarkDead is a no-op for h2mux; mark used at creation so closing
+	// before the first RoundTrip does not retain clientConn in a 5 s unusedWaitTime timer.
+	clientConn.MarkReused()
 	session.clientConn = clientConn
 	return session, nil
 }
@@ -284,6 +287,12 @@ func (s *h2MuxClientSession) ping(ctx context.Context) error {
 
 func (s *h2MuxClientSession) NumStreams() int {
 	return s.clientConn.State().StreamsActive
+}
+
+// ducker (D-687): liveStreams excludes pendingResets so health checks close an
+// empty dead session immediately instead of waiting condemnAfter.
+func (s *h2MuxClientSession) liveStreams() int {
+	return s.clientConn.LiveStreams()
 }
 
 func (s *h2MuxClientSession) Close() error {

@@ -87,6 +87,13 @@ type sessionPinger interface {
 	ping(ctx context.Context) error
 }
 
+// liveStreamCounter — optional interface for sessions whose NumStreams includes
+// non-live concurrency reservations (e.g. HTTP/2 pendingResets) so health checks
+// only treat currently open streams as live (D-687).
+type liveStreamCounter interface {
+	liveStreams() int
+}
+
 // activityConn запоминает, когда из соединения последний раз что-то прочиталось, и
 // отслеживает запись без ответного чтения (D-687) без пробуждений на простое.
 // Время — по настенным часам: монотонные у Go во сне телефона стоят, а NAT оператора
@@ -273,6 +280,22 @@ func (s *checkedSession) CanTakeNewRequest() bool {
 	return !s.isExcluded() && s.abstractSession.CanTakeNewRequest()
 }
 
+// ducker (D-687): fail fast if the session was quarantined or marked suspect
+// between Client.pick and Open so Client.openStream retries immediately.
+func (s *checkedSession) Open(tcpTimeout time.Duration) (net.Conn, error) {
+	if s.isExcluded() {
+		return nil, net.ErrClosed
+	}
+	return s.abstractSession.Open(tcpTimeout)
+}
+
+func (s *checkedSession) liveStreams() int {
+	if c, ok := s.abstractSession.(liveStreamCounter); ok {
+		return c.liveStreams()
+	}
+	return s.NumStreams()
+}
+
 func (s *checkedSession) isExcluded() bool {
 	s.access.Lock()
 	defer s.access.Unlock()
@@ -309,7 +332,7 @@ func (s *checkedSession) verify(ctx context.Context) (bool, error) {
 	if !ok {
 		// smux пинговать не умеет. Пустую сессию дешевле открыть заново, чем гадать;
 		// сессию с потоками оставляем, как было в апстриме.
-		if s.NumStreams() == 0 {
+		if s.liveStreams() == 0 {
 			s.closeSilent("idle smux session")
 			return false, nil
 		}
@@ -348,26 +371,24 @@ func (s *checkedSession) stalled() {
 }
 
 func (s *checkedSession) verifyStall(gen uint64, stallMark int64) {
+	defer s.clearQuarantine(gen)
 	pinger, ok := s.abstractSession.(sessionPinger)
 	if !ok {
-		if s.NumStreams() == 0 {
+		if s.liveStreams() == 0 {
 			s.closeSilent("stalled non-pingable session")
 		}
-		s.clearQuarantine(gen)
 		return
 	}
-	for {
+	// Cap at 2 probes so a backward wall-clock jump cannot spin indefinitely.
+	for attempt := 0; attempt < 2; attempt++ {
 		if s.IsClosed() {
-			s.clearQuarantine(gen)
 			return
 		}
 		res, err := s.probe(context.Background(), pinger, s.client.probeTimeout())
 		if err != nil || !res.alive {
-			s.clearQuarantine(gen)
 			return
 		}
 		if res.err == nil || s.conn.lastRead.Load() > stallMark {
-			s.clearQuarantine(gen)
 			return
 		}
 		// Joined an older probe that passed only on reads prior to this stall; re-probe once.
@@ -377,17 +398,32 @@ func (s *checkedSession) verifyStall(gen uint64, stallMark int64) {
 // onUnacked triggers one lightweight probe when writes went unanswered for unackedTimeout (D-687).
 // Leaves the session eligible for streams until the probe actually fails so slow live servers stay unaffected.
 func (s *checkedSession) onUnacked() {
-	if s.IsClosed() || s.NumStreams() == 0 {
+	if s.IsClosed() {
 		return
 	}
 	since := s.conn.unackedSince.Load()
-	if since == 0 || time.Duration(time.Now().UnixNano()-since) < s.conn.unackedTimeout {
+	if since == 0 {
 		return
 	}
-	if s.isSuspect() {
+	if time.Duration(time.Now().UnixNano()-since) < s.conn.unackedTimeout {
+		// Re-arm in case wall clock jumped backward between onTimer and here; no-op if a
+		// concurrent Read+Write already armed a newer timer.
+		s.conn.armTimer()
 		return
 	}
-	go s.verifyBackground()
+	if s.liveStreams() == 0 || s.isSuspect() {
+		// Clear expired idle/suspect timestamp so future active-stream writes can arm the timer again.
+		s.conn.unackedSince.CompareAndSwap(since, 0)
+		return
+	}
+	go func() {
+		alive, _ := s.verify(context.Background())
+		if alive {
+			// If verify joined an older probe whose read predated since, clear since so
+			// future writes are not left permanently disarmed.
+			s.conn.unackedSince.CompareAndSwap(since, 0)
+		}
+	}()
 }
 
 // probe шлёт пинг; одновременные вызовы ждут один и тот же пинг и уважают отмену ctx.
@@ -427,7 +463,7 @@ func (s *checkedSession) probe(ctx context.Context, pinger sessionPinger, timeou
 			if alive {
 				s.clearSuspect()
 			} else if !closed {
-				if s.NumStreams() == 0 {
+				if s.liveStreams() == 0 {
 					s.closeSilent("no answer to ping")
 				} else {
 					s.condemn(pinger, mark)
@@ -511,7 +547,7 @@ func (s *checkedSession) closeSilent(reason string) {
 		return
 	}
 	s.client.logger.Info("mux: closing dead session (", reason, ", silent for ",
-		s.conn.idle().Round(time.Millisecond), ", streams ", s.NumStreams(), ")")
+		s.conn.idle().Round(time.Millisecond), ", streams ", s.liveStreams(), ")")
 	_ = s.Close()
 }
 

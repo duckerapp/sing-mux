@@ -797,6 +797,43 @@ func (cc *ClientConn) State() ClientConnState {
 	}
 }
 
+// ducker (D-687): LiveStreams returns the number of currently open streams,
+// excluding pendingResets (cancelled streams awaiting a peer PING ACK).
+func (cc *ClientConn) LiveStreams() int {
+	cc.mu.Lock()
+	n := len(cc.streams)
+	cc.mu.Unlock()
+	return n
+}
+
+// ducker (D-687): MarkReused marks cc as used so readLoop.cleanup does not arm a 5 s
+// unusedWaitTime timer when cc is closed before its first RoundTrip.
+func (cc *ClientConn) MarkReused() {
+	atomic.StoreUint32(&cc.atomicReused, 1)
+	cc.mu.Lock()
+	if cc.closed && cc.idleTimer != nil {
+		cc.idleTimer.Stop()
+	}
+	cc.mu.Unlock()
+}
+
+// ducker (D-687): resetUnackedIfIdle clears unacked-write tracking when no streams are
+// active or reserved, preventing idle control-frame flushes from arming an idle timer.
+// Must not be called with cc.mu held.
+func (cc *ClientConn) resetUnackedIfIdle() {
+	cc.mu.Lock()
+	cc.resetUnackedIfIdleLocked()
+	cc.mu.Unlock()
+}
+
+func (cc *ClientConn) resetUnackedIfIdleLocked() {
+	if len(cc.streams) == 0 && cc.streamsReserved == 0 {
+		if r, ok := cc.tconn.(interface{ ResetUnacked() }); ok {
+			r.ResetUnacked()
+		}
+	}
+}
+
 // clientConnIdleState describes the suitability of a client
 // connection to initiate a new RoundTrip request.
 type clientConnIdleState struct {
@@ -2019,11 +2056,7 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 		}
 		// ducker (D-687): disarm any unacked-write timer armed by stream teardown
 		// (e.g. RST_STREAM) so an idle connection has zero wakeups and zero extra PINGs.
-		if cc.streamsReserved == 0 {
-			if r, ok := cc.tconn.(interface{ ResetUnacked() }); ok {
-				r.ResetUnacked()
-			}
-		}
+		cc.resetUnackedIfIdleLocked()
 	}
 	// Wake up writeRequestBody via clientStream.awaitFlowControl and
 	// wake up RoundTrip if there is a pending request.
@@ -2507,14 +2540,21 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 
 	if connAdd != 0 || streamAdd != 0 {
 		cc.wmu.Lock()
-		defer cc.wmu.Unlock()
 		if connAdd != 0 {
 			cc.fr.WriteWindowUpdate(0, mustUint31(connAdd))
 		}
 		if streamAdd != 0 {
 			cc.fr.WriteWindowUpdate(cs.ID, mustUint31(streamAdd))
 		}
-		cc.bw.Flush()
+		werr := cc.bw.Flush()
+		if werr == nil {
+			cc.resetUnackedIfIdle()
+		}
+		cc.wmu.Unlock()
+		if werr != nil {
+			// ducker (D-687): stickyErrWriter poisoned cc.werr; close cc immediately.
+			cc.Close()
+		}
 	}
 	return
 }
@@ -2541,8 +2581,15 @@ func (b transportResponseBody) Close() error {
 			cc.wmu.Lock()
 			// Return connection-level flow control.
 			cc.fr.WriteWindowUpdate(0, uint32(connAdd))
-			cc.bw.Flush()
+			werr := cc.bw.Flush()
+			if werr == nil {
+				cc.resetUnackedIfIdle()
+			}
 			cc.wmu.Unlock()
+			if werr != nil {
+				// ducker (D-687): stickyErrWriter poisoned cc.werr; close cc immediately.
+				cc.Close()
+			}
 		}
 	}
 
@@ -2589,8 +2636,14 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			if connAdd > 0 {
 				cc.wmu.Lock()
 				cc.fr.WriteWindowUpdate(0, uint32(connAdd))
-				cc.bw.Flush()
+				werr := cc.bw.Flush()
+				if werr == nil {
+					cc.resetUnackedIfIdle()
+				}
 				cc.wmu.Unlock()
+				if werr != nil {
+					return werr
+				}
 			}
 		}
 		return nil
@@ -2659,8 +2712,14 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			if sendStream > 0 {
 				cc.fr.WriteWindowUpdate(cs.ID, uint32(sendStream))
 			}
-			cc.bw.Flush()
+			werr := cc.bw.Flush()
+			if werr == nil {
+				cc.resetUnackedIfIdle()
+			}
 			cc.wmu.Unlock()
+			if werr != nil {
+				return werr
+			}
 		}
 
 		if err != nil {
@@ -2755,7 +2814,10 @@ func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
 	}
 	if !f.IsAck() {
 		cc.fr.WriteSettingsAck()
-		cc.bw.Flush()
+		if err := cc.bw.Flush(); err != nil {
+			return err
+		}
+		cc.resetUnackedIfIdle()
 	}
 	return nil
 }
@@ -2922,15 +2984,21 @@ func (cc *ClientConn) Ping(ctx context.Context) error {
 	errc := make(chan struct{})
 	go func() {
 		cc.wmu.Lock()
-		defer cc.wmu.Unlock()
 		if ctx.Err() != nil {
+			cc.wmu.Unlock()
 			return
 		}
-		if pingError = cc.fr.WritePing(false, p); pingError != nil {
-			close(errc)
-			return
+		pingError = cc.fr.WritePing(false, p)
+		if pingError == nil {
+			pingError = cc.bw.Flush()
 		}
-		if pingError = cc.bw.Flush(); pingError != nil {
+		werr := cc.werr
+		cc.wmu.Unlock()
+		if pingError != nil {
+			if werr != nil {
+				// ducker (D-687): stickyErrWriter poisoned cc.werr; close cc immediately.
+				cc.Close()
+			}
 			close(errc)
 			return
 		}
@@ -2972,7 +3040,11 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 	if err := cc.fr.WritePing(true, f.Data); err != nil {
 		return err
 	}
-	return cc.bw.Flush()
+	if err := cc.bw.Flush(); err != nil {
+		return err
+	}
+	cc.resetUnackedIfIdle()
+	return nil
 }
 
 func (rl *clientConnReadLoop) processPushPromise(f *PushPromiseFrame) error {
